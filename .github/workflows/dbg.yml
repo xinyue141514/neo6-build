@@ -1,0 +1,69 @@
+name: build-dfroot3
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libelf-dev libssl-dev cpio xz-utils
+
+      - name: cache-kernel
+        uses: actions/cache@v4
+        with:
+          path: linux-5.10.233
+          key: k510233-v1
+
+      - name: fetch-src
+        run: |
+          if [ ! -d linux-5.10.233 ]; then
+            curl -L -o linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.10.233.tar.xz
+            tar xf linux.tar.xz
+          fi
+          mkdir -p lkm
+          curl -L -o lkm/dfroot.c https://raw.githubusercontent.com/diabl0w/DFRoot/master/lkm/dfroot.c
+          wc -c lkm/dfroot.c
+          head -5 lkm/dfroot.c
+
+      - name: configure
+        run: |
+          cd linux-5.10.233
+          if [ ! -f .config ]; then
+            cp ../device.config .config
+            ./scripts/config -d LTO_CLANG -d LTO_CLANG_FULL -d LTO -d CFI_CLANG -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_BTF -d DEBUG_INFO_REDUCED -d GDB_SCRIPTS -d DEBUG_INFO_BTF_MODULES -d KASAN -d UBSAN
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          fi
+          grep -E "^CONFIG_MODULES=|^CONFIG_MODVERSIONS=|^CONFIG_LOCALVERSION=" .config
+
+      - name: build-vmlinux
+        run: |
+          cd linux-5.10.233
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" vmlinux || true
+          ls -l vmlinux Module.symvers || true
+          wc -l Module.symvers || true
+
+      - name: build-module
+        run: |
+          mkdir -p out && cp lkm/dfroot.c out/
+          printf '%s\n' 'obj-m += dfroot.o' 'CFLAGS_dfroot.o := -Os' > out/Makefile
+          cat out/Makefile
+          make -C linux-5.10.233 M="$PWD/out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules > modbuild.log 2>&1 || true
+          echo "=== modbuild.log ==="
+          tail -60 modbuild.log
+          ls -l out/ || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dbg
+          path: |
+            modbuild.log
+            linux-5.10.233/Module.symvers
+            out/dfroot.ko
