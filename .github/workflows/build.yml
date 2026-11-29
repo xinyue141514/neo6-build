@@ -1,0 +1,57 @@
+name: build-dfroot
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libelf-dev libssl-dev cpio xz-utils
+
+      - name: fetch-src
+        run: |
+          curl -L -o linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.10.233.tar.xz
+          tar xf linux.tar.xz
+          mkdir -p lkm
+          curl -L -o lkm/dfroot.c https://raw.githubusercontent.com/diabl0w/DFRoot/main/lkm/dfroot.c
+          cat > lkm/Makefile <<'MK'
+          obj-m += dfroot.o
+          CFLAGS_dfroot.o := -Os -fno-asynchronous-unwind-tables -fno-unwind-tables
+          MK
+          ls -l lkm device.config
+
+      - name: configure
+        run: |
+          cd linux-5.10.233
+          cp ../device.config .config
+          ./scripts/config -d LTO_CLANG -d LTO_CLANG_FULL -d LTO -d CFI_CLANG -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_BTF -d DEBUG_INFO_REDUCED -d GDB_SCRIPTS -d DEBUG_INFO_BTF_MODULES -d KASAN -d UBSAN
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          grep -E "^CONFIG_(MODVERSIONS|LOCALVERSION)=" .config
+
+      - name: build-vmlinux
+        run: |
+          cd linux-5.10.233
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" vmlinux
+          echo "symvers: $(wc -l < Module.symvers)"
+
+      - name: build-module
+        run: |
+          mkdir -p out && cp lkm/dfroot.c lkm/Makefile out/
+          make -C linux-5.10.233 M="$PWD/out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules
+          ls -l out/dfroot.ko
+          readelf -p .modinfo out/dfroot.ko | grep -i vermagic || true
+          readelf -S out/dfroot.ko | grep -A1 __versions || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dfroot-artifacts
+          path: |
+            linux-5.10.233/Module.symvers
+            out/dfroot.ko
